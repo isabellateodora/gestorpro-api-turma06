@@ -1,0 +1,83 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Infraestrutura EC2 para deploy da API GestorPRO
+
+# Parametros da planta do servidor
+Parameters:
+  # Busca a AMI mais recente do Amazon Linux 2023 pelo parametro publico do SSM
+  AmiAmazonLinux2023:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+# Recursos criados na rede padrao da conta AWS
+Resources:
+  # Security group que libera apenas as portas 22 (SSH) e 8080 (API)
+  GestorProSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Libera entrada nas portas 22 (SSH) e 8080 (API) para o GestorPRO
+      # Regras de entrada de qualquer origem
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          CidrIp: 0.0.0.0/0
+
+  # Instancia EC2 t3.small com Amazon Linux 2023, 20 GB gp3 e sem par de chaves
+  GestorProServidor:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref AmiAmazonLinux2023
+      InstanceType: t3.small
+      # Associa o security group criado na rede padrao
+      SecurityGroupIds:
+        - !Ref GestorProSecurityGroup
+      # Disco raiz de 20 GB do tipo gp3
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+            DeleteOnTermination: true
+      # Nome da instancia no console da AWS
+      Tags:
+        - Key: Name
+          Value: gestorpro-servidor
+      # Script executado no primeiro boot para preparar Docker, Compose e swap
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -e
+
+          # Instala o Docker via dnf e habilita na inicializacao do sistema
+          dnf update -y
+          dnf install -y docker
+          systemctl enable --now docker
+          usermod -aG docker ec2-user
+
+          # Instala o plugin oficial do Docker Compose a partir do GitHub
+          mkdir -p /usr/local/lib/docker/cli-plugins
+          curl -fSL https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64 -o /usr/local/lib/docker/cli-plugins/docker-compose
+          chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+
+          # Cria e ativa 2 GB de swap com dd
+          dd if=/dev/zero of=/swapfile bs=128M count=16
+          chmod 600 /swapfile
+          mkswap /swapfile
+          swapon /swapfile
+          echo '/swapfile swap swap defaults 0 0' >> /etc/fstab
+
+# Saidas exibidas ao finalizar a criacao da stack
+Outputs:
+  # Endereco IP publico da instancia EC2
+  IpPublico:
+    Description: IP publico da instancia gestorpro-servidor
+    Value: !GetAtt GestorProServidor.PublicIp
+
+  # Identificador da instancia EC2
+  IdDaInstancia:
+    Description: ID da instancia gestorpro-servidor
+    Value: !Ref GestorProServidor

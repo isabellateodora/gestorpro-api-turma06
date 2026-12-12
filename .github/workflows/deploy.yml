@@ -1,0 +1,151 @@
+name: Deploy GestorPRO
+
+# Dispara a cada push na main e tambem permite execucao manual
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Garante apenas um deploy por vez
+concurrency:
+  group: deploy-gestorpro
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      # Baixa o codigo do repositorio para o runner
+      - name: Checkout do repositorio
+        uses: actions/checkout@v4
+
+      # Autentica na AWS usando os Secrets do repositorio
+      - name: Configurar credenciais da AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      # Cria ou atualiza a infraestrutura na AWS a partir do infra.yaml
+      - name: Provisionar infraestrutura com CloudFormation
+        run: |
+          aws cloudformation deploy \
+            --template-file infra.yaml \
+            --stack-name gestorpro \
+            --no-fail-on-empty-changeset
+
+      # Le IpPublico e IdDaInstancia da stack e escreve o IP no resumo da execucao
+      - name: Ler saidas da stack e publicar resumo
+        id: saidas
+        run: |
+          IP_PUBLICO=$(aws cloudformation describe-stacks \
+            --stack-name gestorpro \
+            --query "Stacks[0].Outputs[?OutputKey=='IpPublico'].OutputValue" \
+            --output text)
+          ID_INSTANCIA=$(aws cloudformation describe-stacks \
+            --stack-name gestorpro \
+            --query "Stacks[0].Outputs[?OutputKey=='IdDaInstancia'].OutputValue" \
+            --output text)
+          echo "ip_publico=$IP_PUBLICO" >> "$GITHUB_OUTPUT"
+          echo "id_instancia=$ID_INSTANCIA" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Deploy GestorPRO"
+            echo "- **IP Público:** \`$IP_PUBLICO\`"
+            echo "- **API:** http://$IP_PUBLICO:8080/produtos"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # Constroi a imagem Docker da aplicacao com o Dockerfile do projeto
+      - name: Construir imagem Docker gestorpro-api
+        run: docker build -t gestorpro-api .
+
+      # Gera um par de chaves SSH descartavel apenas para esta execucao
+      - name: Gerar chave SSH temporaria
+        run: ssh-keygen -t rsa -b 2048 -f /tmp/deploy_key -N ""
+
+      # Libera a chave a cada tentativa e aguarda Docker e Compose ficarem prontos (ate 5 min)
+      - name: Aguardar Docker no servidor
+        run: |
+          IP="${{ steps.saidas.outputs.ip_publico }}"
+          ID="${{ steps.saidas.outputs.id_instancia }}"
+          for i in $(seq 1 30); do
+            aws ec2-instance-connect send-ssh-public-key \
+              --instance-id "$ID" \
+              --instance-os-user ec2-user \
+              --ssh-public-key file:///tmp/deploy_key.pub >/dev/null
+            if ssh -i /tmp/deploy_key -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 "ec2-user@$IP" "docker compose version && docker info >/dev/null"; then
+              echo "Docker e Docker Compose prontos no servidor."
+              exit 0
+            fi
+            echo "Tentativa $i/30: aguardando Docker iniciar no servidor..."
+            sleep 10
+          done
+          echo "Tempo esgotado aguardando Docker no servidor."
+          exit 1
+
+      # Envia compose.yaml, .env e a imagem Docker para a pasta gestorpro no servidor
+      - name: Enviar arquivos e imagem para o servidor
+        env:
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+        run: |
+          IP="${{ steps.saidas.outputs.ip_publico }}"
+          ID="${{ steps.saidas.outputs.id_instancia }}"
+
+          printf 'DB_PASSWORD=%s\nJWT_SECRET=%s\n' "$DB_PASSWORD" "$JWT_SECRET" > /tmp/.env
+
+          aws ec2-instance-connect send-ssh-public-key \
+            --instance-id "$ID" \
+            --instance-os-user ec2-user \
+            --ssh-public-key file:///tmp/deploy_key.pub >/dev/null
+          ssh -i /tmp/deploy_key -o StrictHostKeyChecking=accept-new "ec2-user@$IP" "mkdir -p ~/gestorpro"
+
+          aws ec2-instance-connect send-ssh-public-key \
+            --instance-id "$ID" \
+            --instance-os-user ec2-user \
+            --ssh-public-key file:///tmp/deploy_key.pub >/dev/null
+          scp -i /tmp/deploy_key -o StrictHostKeyChecking=accept-new compose.yaml /tmp/.env "ec2-user@$IP:~/gestorpro/"
+          rm -f /tmp/.env
+
+          aws ec2-instance-connect send-ssh-public-key \
+            --instance-id "$ID" \
+            --instance-os-user ec2-user \
+            --ssh-public-key file:///tmp/deploy_key.pub >/dev/null
+          docker save gestorpro-api | ssh -C -i /tmp/deploy_key -o StrictHostKeyChecking=accept-new "ec2-user@$IP" "docker load"
+
+      # Sobe os containers com a nova imagem e remove imagens antigas sem uso (sem apagar volumes)
+      - name: Subir containers e limpar imagens antigas
+        run: |
+          IP="${{ steps.saidas.outputs.ip_publico }}"
+          ID="${{ steps.saidas.outputs.id_instancia }}"
+          aws ec2-instance-connect send-ssh-public-key \
+            --instance-id "$ID" \
+            --instance-os-user ec2-user \
+            --ssh-public-key file:///tmp/deploy_key.pub >/dev/null
+          ssh -i /tmp/deploy_key -o StrictHostKeyChecking=accept-new "ec2-user@$IP" \
+            "cd ~/gestorpro && docker compose up -d --no-build && docker image prune -f"
+
+      # Aguarda a API responder 401 em /produtos por ate 2 minutos ou falha mostrando os logs
+      - name: Validar API no ar
+        run: |
+          IP="${{ steps.saidas.outputs.ip_publico }}"
+          ID="${{ steps.saidas.outputs.id_instancia }}"
+          for i in $(seq 1 24); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" --max-time 5 "http://$IP:8080/produtos" || true)
+            if [ "$STATUS" = "401" ]; then
+              echo "API no ar! Resposta HTTP $STATUS em http://$IP:8080/produtos"
+              exit 0
+            fi
+            echo "Tentativa $i/24: resposta atual HTTP $STATUS..."
+            sleep 5
+          done
+          echo "API nao respondeu 401 em 2 minutos. Logs do container:"
+          aws ec2-instance-connect send-ssh-public-key \
+            --instance-id "$ID" \
+            --instance-os-user ec2-user \
+            --ssh-public-key file:///tmp/deploy_key.pub >/dev/null
+          ssh -i /tmp/deploy_key -o StrictHostKeyChecking=accept-new "ec2-user@$IP" \
+            "cd ~/gestorpro && docker compose ps && docker compose logs --tail=100 api"
+          exit 1
